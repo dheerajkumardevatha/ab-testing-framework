@@ -1,6 +1,19 @@
-numpy>=1.24
+# Core
+numpy>=1.26
 scipy>=1.11
 pandas>=2.0
 matplotlib>=3.7
+
+# Fast conjugate engine (no heavy dependencies)
 streamlit>=1.32
+
+# Full PyMC engine (NUTS sampler)
+# Requires Python 3.11+ and ~2GB disk space
+# Install via conda for best performance:
+#   conda install -c conda-forge pymc
+# Or pip (slower sampling without C extensions):
+pymc>=5.12
+arviz>=0.19
+
+# Dev
 pytest>=7.4

@@ -1,0 +1,16 @@
+name: ab-testing
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.11
+  - pymc>=5.12
+  - arviz>=0.19
+  - numpy>=1.26
+  - scipy>=1.11
+  - pandas>=2.0
+  - matplotlib>=3.7
+  - streamlit>=1.32
+  - pytest>=7.4
+  - jupyter
+  - pip

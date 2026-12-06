@@ -23,6 +23,7 @@ from src.ab_test_engine import (
 
 st.set_page_config(page_title="Bayesian A/B/n Test Analyzer", layout="wide")
 st.title("🧠 Bayesian A/B/n Test Analyzer")
+st.caption("Fast conjugate engine for quick results · PyMC NUTS sampler for full posterior inference")
 
 # ---------------------------------------------------------------------------
 # Sidebar
@@ -82,7 +83,21 @@ if uploaded_file:
     # ---------------------------------------------------------------------------
     # Run tests
     # ---------------------------------------------------------------------------
-    if st.button("▶ Run Bayesian Analysis"):
+    tab1, tab2 = st.tabs(["⚡ Fast (Conjugate / Monte Carlo)", "🔬 Full PyMC (NUTS Sampler)"])
+
+    with tab2:
+        from src.pymc_streamlit import render_pymc_tab
+        render_pymc_tab(
+            df=df, metric=metric,
+            rope_threshold=rope_threshold,
+            outlier_pct=outlier_pct,
+            draws=2000, chains=4,
+        )
+
+    with tab1:
+        pass  # existing analysis button below runs in this tab
+
+    if st.button("▶ Run Fast Analysis"):
         trim_pct = outlier_pct if enable_outlier_removal else 0.0
 
         with st.spinner("Simulating posteriors..."):
