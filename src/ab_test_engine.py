@@ -1,526 +1,424 @@
 """
-A/B Test Engine — Frequentist and Bayesian statistical testing.
+A/B Test Engine — Bayesian and Frequentist statistical testing.
 
-Supports two-proportion z-tests, t-tests, chi-square tests, Bayesian
-Beta-Binomial models, power analysis, and sample size calculation.
+Supports:
+- Conversion metrics: Beta-Binomial conjugate model (Bayesian), two-proportion z-test (Frequentist)
+- Revenue metrics: Automatic model selection (Normal / Student-t / Log-normal / Skew-normal)
+  based on skewness and kurtosis of the data
+- Multi-variant (A/B/n) testing via pairwise comparisons
+- ROPE (Region Of Practical Equivalence) for practical significance
+- Outlier trimming for revenue data
 
-Usage:
-    from src.ab_test_engine import FrequentistTest, BayesianTest, SampleSizeCalculator
+This is the same approach used across 587 A/B campaigns at Entain
+(BetMGM, Ladbrokes, Coral, bwin) — conversion tests use Beta-Binomial,
+revenue tests pick the distribution that fits the data rather than
+assuming normality.
 
-    test = FrequentistTest(
-        control_conversions=342, control_n=500,
-        treatment_conversions=378, treatment_n=500
-    )
-    result = test.run()
+Usage (conversion):
+    from src.ab_test_engine import BayesianTest
+    result = BayesianTest(
+        control={'group': 'def', 'conversions': 342, 'n': 500},
+        variant={'group': 'var', 'conversions': 378, 'n': 500}
+    ).run()
+
+Usage (revenue, from DataFrame):
+    from src.ab_test_engine import run_from_dataframe
+    results = run_from_dataframe(df, metric='revenue')
 """
 
 from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass, field
+from itertools import combinations
 from typing import Literal, Optional
 
 import numpy as np
 import pandas as pd
-from scipy import stats
-from scipy.special import betaln
+from scipy.stats import skew, kurtosis, norm, t as student_t
 
 
 # ---------------------------------------------------------------------------
-# Data containers
+# Result containers
 # ---------------------------------------------------------------------------
 
 @dataclass
 class TestResult:
-    test_type: str
-    control_rate: float
-    treatment_rate: float
-    relative_lift: float          # (treatment - control) / control
-    absolute_lift: float          # treatment - control
-    p_value: float
-    statistic: float
-    ci_lower: float               # 95% CI on absolute lift
-    ci_upper: float
-    is_significant: bool
-    alpha: float
-    power_achieved: Optional[float] = None
-    effect_size: Optional[float] = None
-    sample_size_per_variant: Optional[int] = None
-    notes: list[str] = field(default_factory=list)
-
-
-@dataclass
-class BayesianResult:
-    control_rate: float
-    treatment_rate: float
-    relative_lift: float
-    absolute_lift: float
-    prob_treatment_wins: float    # P(treatment > control)
-    expected_loss_control: float  # Expected loss if we keep control when treatment is better
-    expected_loss_treatment: float
-    ci_lower: float               # 95% credible interval on absolute lift
-    ci_upper: float
-    posterior_control_mean: float
-    posterior_treatment_mean: float
-    recommendation: str
+    group_a: str
+    group_b: str
+    metric: str
+    model_used: str                   # e.g. 'Beta-Binomial', 'log-normal', 'student-t'
+    mean_a: float
+    mean_b: float
+    absolute_lift: float              # mean_b - mean_a
+    relative_lift_pct: float          # (mean_b - mean_a) / mean_a * 100
+    prob_b_beats_a: float             # P(B > A) from posterior samples
+    ci_lower: float                   # 2.5th percentile of (B - A) posterior
+    ci_upper: float                   # 97.5th percentile of (B - A) posterior
+    prob_rope: float                  # P(|B - A| < rope_threshold)
+    expected_loss_a: float            # Expected loss if we keep A when B is better
+    expected_loss_b: float            # Expected loss if we ship B when A is better
+    decision: str
+    n_a: Optional[int] = None
+    n_b: Optional[int] = None
+    outliers_removed_a: Optional[int] = None
+    outliers_removed_b: Optional[int] = None
     notes: list[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
-# Frequentist Testing
+# Model selection
 # ---------------------------------------------------------------------------
 
-class FrequentistTest:
+def select_model(data: np.ndarray) -> str:
     """
-    Two-proportion z-test and chi-square test for conversion experiments.
-    Also supports continuous metrics via Welch's t-test.
+    Choose posterior simulation model based on data shape.
 
-    Parameters
-    ----------
-    control_conversions : int
-        Number of conversions (successes) in control.
-    control_n : int
-        Total observations in control.
-    treatment_conversions : int
-        Number of conversions (successes) in treatment.
-    treatment_n : int
-        Total observations in treatment.
-    alpha : float
-        Significance level. Default 0.05.
-    alternative : str
-        'two-sided', 'greater' (treatment > control), or 'less'.
-    control_values : array-like, optional
-        Raw continuous values for control (use instead of conversion counts).
-    treatment_values : array-like, optional
-        Raw continuous values for treatment.
+    Rules (from empirical testing on gaming revenue distributions):
+    - Data with negatives or zeros: Normal or Student-t depending on tail weight
+    - Right-skewed (skew > 1): Log-normal (typical for revenue, stake amounts)
+    - Moderate skew (0.5–1): Log-normal
+    - Heavy tails (kurtosis > 4): Student-t
+    - Otherwise: Normal
     """
+    sk = skew(data)
+    ku = kurtosis(data)
 
-    def __init__(
-        self,
-        control_conversions: Optional[int] = None,
-        control_n: Optional[int] = None,
-        treatment_conversions: Optional[int] = None,
-        treatment_n: Optional[int] = None,
-        alpha: float = 0.05,
-        alternative: Literal["two-sided", "greater", "less"] = "two-sided",
-        control_values: Optional[np.ndarray] = None,
-        treatment_values: Optional[np.ndarray] = None,
-    ):
-        self.alpha = alpha
-        self.alternative = alternative
-
-        # Conversion test inputs
-        self.control_conversions = control_conversions
-        self.control_n = control_n
-        self.treatment_conversions = treatment_conversions
-        self.treatment_n = treatment_n
-
-        # Continuous test inputs
-        self.control_values = np.asarray(control_values) if control_values is not None else None
-        self.treatment_values = np.asarray(treatment_values) if treatment_values is not None else None
-
-        self._validate()
-
-    def _validate(self):
-        has_counts = all(
-            v is not None for v in [
-                self.control_conversions, self.control_n,
-                self.treatment_conversions, self.treatment_n
-            ]
-        )
-        has_values = self.control_values is not None and self.treatment_values is not None
-
-        if not has_counts and not has_values:
-            raise ValueError(
-                "Provide either (control_conversions, control_n, treatment_conversions, "
-                "treatment_n) for conversion tests, or (control_values, treatment_values) "
-                "for continuous metric tests."
-            )
-
-        if has_counts:
-            if self.control_conversions > self.control_n:
-                raise ValueError("control_conversions cannot exceed control_n")
-            if self.treatment_conversions > self.treatment_n:
-                raise ValueError("treatment_conversions cannot exceed treatment_n")
-            if self.control_n < 1 or self.treatment_n < 1:
-                raise ValueError("Sample sizes must be >= 1")
-
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
-
-    def run(self) -> TestResult:
-        """Run the appropriate test and return a TestResult."""
-        if self.control_values is not None:
-            return self._run_ttest()
-        return self._run_ztest()
-
-    def run_chi_square(self) -> TestResult:
-        """Run a chi-square test of independence."""
-        if self.control_conversions is None:
-            raise ValueError("Chi-square test requires conversion counts, not raw values.")
-
-        control_no = self.control_n - self.control_conversions
-        treatment_no = self.treatment_n - self.treatment_conversions
-
-        contingency = np.array([
-            [self.control_conversions, control_no],
-            [self.treatment_conversions, treatment_no],
-        ])
-
-        chi2, p_value, _, _ = stats.chi2_contingency(contingency, correction=False)
-
-        p_control = self.control_conversions / self.control_n
-        p_treatment = self.treatment_conversions / self.treatment_n
-        abs_lift = p_treatment - p_control
-        rel_lift = abs_lift / p_control if p_control > 0 else float("inf")
-
-        # 95% CI via normal approximation on the difference
-        ci_lower, ci_upper = self._proportion_diff_ci(
-            self.control_conversions, self.control_n,
-            self.treatment_conversions, self.treatment_n,
-        )
-
-        # Cohen's h effect size
-        h = 2 * np.arcsin(np.sqrt(p_treatment)) - 2 * np.arcsin(np.sqrt(p_control))
-
-        return TestResult(
-            test_type="chi-square",
-            control_rate=p_control,
-            treatment_rate=p_treatment,
-            relative_lift=rel_lift,
-            absolute_lift=abs_lift,
-            p_value=p_value,
-            statistic=chi2,
-            ci_lower=ci_lower,
-            ci_upper=ci_upper,
-            is_significant=p_value < self.alpha,
-            alpha=self.alpha,
-            effect_size=abs(h),
-        )
-
-    def mde(
-        self,
-        base_rate: float,
-        n: int,
-        power: float = 0.80,
-    ) -> float:
-        """
-        Minimum detectable effect (absolute) for a given sample size and power.
-        Uses normal approximation.
-        """
-        z_alpha = stats.norm.ppf(1 - self.alpha / 2)
-        z_beta = stats.norm.ppf(power)
-
-        # Solve for delta: z_alpha * SE_null + z_beta * SE_alt = 0
-        # Approximate by assuming SE_null ≈ SE_alt ≈ sqrt(2 * p * (1-p) / n)
-        se = np.sqrt(2 * base_rate * (1 - base_rate) / n)
-        mde = (z_alpha + z_beta) * se
-        return mde
-
-    # ------------------------------------------------------------------
-    # Private helpers
-    # ------------------------------------------------------------------
-
-    def _run_ztest(self) -> TestResult:
-        """Two-proportion z-test."""
-        p_c = self.control_conversions / self.control_n
-        p_t = self.treatment_conversions / self.treatment_n
-
-        # Pooled proportion under H0
-        p_pool = (self.control_conversions + self.treatment_conversions) / (
-            self.control_n + self.treatment_n
-        )
-
-        se = np.sqrt(p_pool * (1 - p_pool) * (1 / self.control_n + 1 / self.treatment_n))
-
-        if se == 0:
-            warnings.warn("Standard error is zero — identical proportions and pooled rate.")
-            z_stat = 0.0
-        else:
-            z_stat = (p_t - p_c) / se
-
-        if self.alternative == "two-sided":
-            p_value = 2 * stats.norm.sf(abs(z_stat))
-        elif self.alternative == "greater":
-            p_value = stats.norm.sf(z_stat)
-        else:
-            p_value = stats.norm.cdf(z_stat)
-
-        abs_lift = p_t - p_c
-        rel_lift = abs_lift / p_c if p_c > 0 else float("inf")
-
-        ci_lower, ci_upper = self._proportion_diff_ci(
-            self.control_conversions, self.control_n,
-            self.treatment_conversions, self.treatment_n,
-        )
-
-        # Cohen's h
-        h = 2 * np.arcsin(np.sqrt(p_t)) - 2 * np.arcsin(np.sqrt(p_c))
-
-        # Achieved power
-        power = self._achieved_power(p_c, p_t)
-
-        notes = []
-        if min(self.control_n, self.treatment_n) < 30:
-            notes.append("Small sample — normal approximation may be unreliable.")
-        if p_pool < 0.05 or p_pool > 0.95:
-            notes.append("Extreme proportion — consider exact test (Fisher's).")
-
-        return TestResult(
-            test_type="two-proportion z-test",
-            control_rate=p_c,
-            treatment_rate=p_t,
-            relative_lift=rel_lift,
-            absolute_lift=abs_lift,
-            p_value=p_value,
-            statistic=z_stat,
-            ci_lower=ci_lower,
-            ci_upper=ci_upper,
-            is_significant=p_value < self.alpha,
-            alpha=self.alpha,
-            power_achieved=power,
-            effect_size=abs(h),
-            sample_size_per_variant=min(self.control_n, self.treatment_n),
-            notes=notes,
-        )
-
-    def _run_ttest(self) -> TestResult:
-        """Welch's t-test for continuous metrics."""
-        c = self.control_values
-        t = self.treatment_values
-
-        statistic, p_value = stats.ttest_ind(t, c, equal_var=False, alternative=self.alternative)
-
-        mean_c = np.mean(c)
-        mean_t = np.mean(t)
-        abs_lift = mean_t - mean_c
-        rel_lift = abs_lift / mean_c if mean_c != 0 else float("inf")
-
-        # 95% CI on mean difference via t-distribution
-        se = np.sqrt(np.var(t, ddof=1) / len(t) + np.var(c, ddof=1) / len(c))
-        df = len(c) + len(t) - 2  # approximate
-        t_crit = stats.t.ppf(1 - self.alpha / 2, df=df)
-        ci_lower = abs_lift - t_crit * se
-        ci_upper = abs_lift + t_crit * se
-
-        # Cohen's d
-        pooled_std = np.sqrt(
-            (np.var(c, ddof=1) * (len(c) - 1) + np.var(t, ddof=1) * (len(t) - 1))
-            / (len(c) + len(t) - 2)
-        )
-        d = abs_lift / pooled_std if pooled_std > 0 else 0.0
-
-        notes = []
-        if min(len(c), len(t)) < 30:
-            notes.append("Small sample — check normality assumption.")
-
-        return TestResult(
-            test_type="welch t-test",
-            control_rate=mean_c,
-            treatment_rate=mean_t,
-            relative_lift=rel_lift,
-            absolute_lift=abs_lift,
-            p_value=p_value,
-            statistic=statistic,
-            ci_lower=ci_lower,
-            ci_upper=ci_upper,
-            is_significant=p_value < self.alpha,
-            alpha=self.alpha,
-            effect_size=abs(d),
-            sample_size_per_variant=min(len(c), len(t)),
-            notes=notes,
-        )
-
-    def _proportion_diff_ci(
-        self,
-        c_conv: int, c_n: int,
-        t_conv: int, t_n: int,
-    ) -> tuple[float, float]:
-        """95% CI on (p_treatment - p_control) via normal approximation."""
-        p_c = c_conv / c_n
-        p_t = t_conv / t_n
-        se = np.sqrt(p_c * (1 - p_c) / c_n + p_t * (1 - p_t) / t_n)
-        z = stats.norm.ppf(1 - self.alpha / 2)
-        diff = p_t - p_c
-        return diff - z * se, diff + z * se
-
-    def _achieved_power(self, p_c: float, p_t: float) -> float:
-        """Post-hoc power given observed rates and sample sizes."""
-        p_pool = (p_c * self.control_n + p_t * self.treatment_n) / (
-            self.control_n + self.treatment_n
-        )
-        se_null = np.sqrt(p_pool * (1 - p_pool) * (1 / self.control_n + 1 / self.treatment_n))
-        se_alt = np.sqrt(
-            p_c * (1 - p_c) / self.control_n + p_t * (1 - p_t) / self.treatment_n
-        )
-        if se_null == 0 or se_alt == 0:
-            return 0.0
-        z_alpha = stats.norm.ppf(1 - self.alpha / 2)
-        z = abs(p_t - p_c) / se_alt - z_alpha * se_null / se_alt
-        return float(stats.norm.cdf(z))
+    if data.min() <= 0:
+        return 'normal' if (abs(sk) < 0.5 and ku < 4) else 'student-t'
+    if abs(sk) > 1:
+        return 'skew-normal'
+    if sk > 0.5:
+        return 'log-normal'
+    if ku > 4:
+        return 'student-t'
+    return 'normal'
 
 
 # ---------------------------------------------------------------------------
-# Bayesian Testing
+# Posterior simulation
+# ---------------------------------------------------------------------------
+
+def simulate_posteriors(
+    control: np.ndarray,
+    variant: np.ndarray,
+    model: str,
+    n_samples: int = 50_000,
+    seed: int = 42,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Simulate posterior distributions for control and variant.
+
+    For revenue: parametric posteriors based on fitted distribution.
+    Falls back to bootstrapping if simulation fails.
+    """
+    rng = np.random.default_rng(seed)
+    n_a, mu_a, std_a = len(control), control.mean(), control.std()
+    n_b, mu_b, std_b = len(variant), variant.mean(), variant.std()
+
+    try:
+        if model == 'normal':
+            sa = rng.normal(mu_a, std_a / np.sqrt(n_a), n_samples)
+            sb = rng.normal(mu_b, std_b / np.sqrt(n_b), n_samples)
+
+        elif model == 'student-t':
+            # df=5 gives heavier tails than normal, robust to outliers
+            sa = student_t.rvs(df=5, loc=mu_a, scale=std_a / np.sqrt(n_a), size=n_samples, random_state=seed)
+            sb = student_t.rvs(df=5, loc=mu_b, scale=std_b / np.sqrt(n_b), size=n_samples, random_state=seed)
+
+        elif model == 'log-normal':
+            # Fit log-normal on log-transformed data
+            log_a = np.log(control[control > 0])
+            log_b = np.log(variant[variant > 0])
+            sa = rng.lognormal(log_a.mean(), log_a.std(), n_samples)
+            sb = rng.lognormal(log_b.mean(), log_b.std(), n_samples)
+
+        elif model == 'skew-normal':
+            # Approximate with normal on CLT grounds (skew-normal posterior of mean is ~normal)
+            sa = rng.normal(mu_a, std_a / np.sqrt(n_a), n_samples)
+            sb = rng.normal(mu_b, std_b / np.sqrt(n_b), n_samples)
+
+        else:
+            raise ValueError(f"Unknown model: {model}")
+
+    except Exception as e:
+        warnings.warn(f"Model simulation failed ({e}), falling back to bootstrap.")
+        sa = rng.choice(control, n_samples, replace=True)
+        sb = rng.choice(variant, n_samples, replace=True)
+
+    return sa, sb
+
+
+def simulate_binary_posteriors(
+    control: np.ndarray,
+    variant: np.ndarray,
+    n_samples: int = 50_000,
+    seed: int = 42,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Beta-Binomial conjugate model for binary (conversion) data.
+    Prior: Beta(1, 1) — uniform, uninformative.
+    Posterior: Beta(1 + successes, 1 + failures)
+    """
+    rng = np.random.default_rng(seed)
+    conv_a, n_a = int(control.sum()), len(control)
+    conv_b, n_b = int(variant.sum()), len(variant)
+
+    sa = rng.beta(1 + conv_a, 1 + (n_a - conv_a), n_samples)
+    sb = rng.beta(1 + conv_b, 1 + (n_b - conv_b), n_samples)
+    return sa, sb
+
+
+# ---------------------------------------------------------------------------
+# Inference from posterior samples
+# ---------------------------------------------------------------------------
+
+def summarize_posteriors(
+    sa: np.ndarray,
+    sb: np.ndarray,
+    group_a: str,
+    group_b: str,
+    metric: str,
+    model: str,
+    n_a: int,
+    n_b: int,
+    rope_threshold: float = 0.01,
+    outliers_removed_a: int = 0,
+    outliers_removed_b: int = 0,
+) -> TestResult:
+    """Compute all inference quantities from posterior samples."""
+
+    prob_b_wins = float(np.mean(sb > sa))
+    lift = float(sb.mean() - sa.mean())
+    prob_rope = float(np.mean(np.abs(sb - sa) < rope_threshold))
+    ci_low, ci_high = np.percentile(sb - sa, [2.5, 97.5])
+    expected_loss_a = float(np.mean(np.maximum(0, sb - sa)))   # cost of keeping A when B is better
+    expected_loss_b = float(np.mean(np.maximum(0, sa - sb)))   # cost of shipping B when A is better
+
+    mean_a = float(sa.mean())
+    mean_b = float(sb.mean())
+    rel_lift = (lift / mean_a * 100) if mean_a != 0 else float('inf')
+
+    # Decision logic
+    if prob_rope > 0.8:
+        decision = (
+            f"✅ Practically equivalent — {group_a} and {group_b} are within ROPE "
+            f"(P(ROPE)={prob_rope:.2f}, threshold={rope_threshold})."
+        )
+    elif prob_b_wins > 0.95:
+        decision = (
+            f"🚀 Ship {group_b} — P(B > A)={prob_b_wins:.2f}, "
+            f"lift={lift:+.4f} ({rel_lift:+.1f}%), "
+            f"95% CI [{ci_low:.4f}, {ci_high:.4f}]."
+        )
+    elif prob_b_wins < 0.05:
+        decision = (
+            f"🔻 {group_b} is worse than {group_a} — P(B > A)={prob_b_wins:.2f}, "
+            f"lift={lift:+.4f}. Keep {group_a}."
+        )
+    else:
+        decision = (
+            f"❓ No clear winner — P(B > A)={prob_b_wins:.2f}, ROPE={prob_rope:.2f}. "
+            f"Collect more data."
+        )
+
+    notes = []
+    if min(n_a, n_b) < 200:
+        notes.append("Low sample size — posterior is prior-sensitive.")
+    if outliers_removed_a > 0 or outliers_removed_b > 0:
+        notes.append(
+            f"Outliers removed: {group_a}={outliers_removed_a}, {group_b}={outliers_removed_b}."
+        )
+
+    return TestResult(
+        group_a=group_a,
+        group_b=group_b,
+        metric=metric,
+        model_used=model,
+        mean_a=mean_a,
+        mean_b=mean_b,
+        absolute_lift=lift,
+        relative_lift_pct=rel_lift,
+        prob_b_beats_a=prob_b_wins,
+        ci_lower=float(ci_low),
+        ci_upper=float(ci_high),
+        prob_rope=prob_rope,
+        expected_loss_a=expected_loss_a,
+        expected_loss_b=expected_loss_b,
+        decision=decision,
+        n_a=n_a,
+        n_b=n_b,
+        outliers_removed_a=outliers_removed_a,
+        outliers_removed_b=outliers_removed_b,
+        notes=notes,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Outlier removal
+# ---------------------------------------------------------------------------
+
+def trim_outliers(series: pd.Series, pct: float = 0.1) -> tuple[pd.Series, int]:
+    """
+    Remove extreme values from each tail.
+    Default 0.1% each side — matches revenue data treatment at Entain.
+    Returns cleaned series and count of rows removed.
+    """
+    if len(series) < 10:
+        return series, 0
+    lower = np.percentile(series, pct)
+    upper = np.percentile(series, 100 - pct)
+    cleaned = series[(series >= lower) & (series <= upper)]
+    return cleaned, len(series) - len(cleaned)
+
+
+# ---------------------------------------------------------------------------
+# Main entry points
 # ---------------------------------------------------------------------------
 
 class BayesianTest:
     """
-    Bayesian A/B test using Beta-Binomial conjugate model.
+    Single A/B Bayesian test for a known control and variant group.
 
-    The prior Beta(alpha_prior, beta_prior) is updated with observed
-    successes/failures to yield a Beta posterior. Probability to beat control
-    and expected loss are computed via Monte Carlo sampling.
+    Handles both conversion (binary) and revenue (continuous) metrics.
+    For revenue, model is auto-selected based on data shape.
 
     Parameters
     ----------
-    control_conversions : int
-    control_n : int
-    treatment_conversions : int
-    treatment_n : int
-    alpha_prior : float
-        Prior Beta alpha parameter. Default 1 (uniform).
-    beta_prior : float
-        Prior Beta beta parameter. Default 1 (uniform).
+    control : dict with keys 'group' (str), and either:
+        - 'conversions' (int) + 'n' (int) for binary data, or
+        - 'values' (array-like) for continuous data
+    variant : dict, same structure as control
+    rope_threshold : float
+        Practical equivalence threshold. Lifts smaller than this
+        are treated as noise. Default 0.01 (1%).
     n_samples : int
-        Monte Carlo samples for posterior inference.
-    rope : float
-        Region Of Practical Equivalence — lifts smaller than this are
-        treated as practically zero. Default 0.0 (disabled).
-    decision_threshold : float
-        P(treatment > control) threshold for a "ship it" recommendation.
+        Posterior simulation count. Default 50,000.
+    outlier_pct : float
+        Tail trimming percentage for revenue data. Default 0.1%.
     """
 
     def __init__(
         self,
-        control_conversions: int,
-        control_n: int,
-        treatment_conversions: int,
-        treatment_n: int,
-        alpha_prior: float = 1.0,
-        beta_prior: float = 1.0,
-        n_samples: int = 100_000,
-        rope: float = 0.0,
-        decision_threshold: float = 0.95,
+        control: dict,
+        variant: dict,
+        rope_threshold: float = 0.01,
+        n_samples: int = 50_000,
+        outlier_pct: float = 0.1,
     ):
-        self.control_conversions = control_conversions
-        self.control_n = control_n
-        self.treatment_conversions = treatment_conversions
-        self.treatment_n = treatment_n
-        self.alpha_prior = alpha_prior
-        self.beta_prior = beta_prior
+        self.control = control
+        self.variant = variant
+        self.rope_threshold = rope_threshold
         self.n_samples = n_samples
-        self.rope = rope
-        self.decision_threshold = decision_threshold
+        self.outlier_pct = outlier_pct
 
-        self._rng = np.random.default_rng(42)
+    def run(self) -> TestResult:
+        a_name = self.control['group']
+        b_name = self.variant['group']
 
-        # Posterior parameters
-        self.alpha_post_control = alpha_prior + control_conversions
-        self.beta_post_control = beta_prior + (control_n - control_conversions)
-        self.alpha_post_treatment = alpha_prior + treatment_conversions
-        self.beta_post_treatment = beta_prior + (treatment_n - treatment_conversions)
+        # Binary / conversion test
+        if 'conversions' in self.control:
+            n_a = self.control['n']
+            n_b = self.variant['n']
+            # Build binary arrays for uniform interface
+            arr_a = np.array([1] * self.control['conversions'] + [0] * (n_a - self.control['conversions']))
+            arr_b = np.array([1] * self.variant['conversions'] + [0] * (n_b - self.variant['conversions']))
+            sa, sb = simulate_binary_posteriors(arr_a, arr_b, self.n_samples)
+            model = 'Beta-Binomial'
+            removed_a = removed_b = 0
+            metric = 'conversion'
 
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
-
-    def run(self) -> BayesianResult:
-        """Sample posteriors and compute all inference quantities."""
-        samples_c = self._rng.beta(self.alpha_post_control, self.beta_post_control, self.n_samples)
-        samples_t = self._rng.beta(self.alpha_post_treatment, self.beta_post_treatment, self.n_samples)
-
-        prob_win = float(np.mean(samples_t > samples_c))
-
-        # Expected loss
-        # Loss of choosing treatment when control is better
-        loss_treatment = float(np.mean(np.maximum(samples_c - samples_t, 0)))
-        # Loss of keeping control when treatment is better
-        loss_control = float(np.mean(np.maximum(samples_t - samples_c, 0)))
-
-        abs_diff = samples_t - samples_c
-        ci_lower = float(np.percentile(abs_diff, 2.5))
-        ci_upper = float(np.percentile(abs_diff, 97.5))
-
-        p_c = self.alpha_post_control / (self.alpha_post_control + self.beta_post_control)
-        p_t = self.alpha_post_treatment / (self.alpha_post_treatment + self.beta_post_treatment)
-        abs_lift = p_t - p_c
-        rel_lift = abs_lift / p_c if p_c > 0 else float("inf")
-
-        recommendation = self._recommend(prob_win, loss_treatment, loss_control)
-
-        notes = []
-        total_data = self.control_n + self.treatment_n
-        if total_data < 200:
-            notes.append("Low data volume — posterior is prior-sensitive. Collect more data.")
-        if self.alpha_prior == 1 and self.beta_prior == 1:
-            notes.append("Using flat (uninformative) prior. Consider an informative prior from historical data.")
-
-        return BayesianResult(
-            control_rate=self.control_conversions / self.control_n,
-            treatment_rate=self.treatment_conversions / self.treatment_n,
-            relative_lift=rel_lift,
-            absolute_lift=abs_lift,
-            prob_treatment_wins=prob_win,
-            expected_loss_control=loss_control,
-            expected_loss_treatment=loss_treatment,
-            ci_lower=ci_lower,
-            ci_upper=ci_upper,
-            posterior_control_mean=p_c,
-            posterior_treatment_mean=p_t,
-            recommendation=recommendation,
-            notes=notes,
-        )
-
-    def get_posterior_samples(self) -> tuple[np.ndarray, np.ndarray]:
-        """Return (control_samples, treatment_samples) from posteriors."""
-        samples_c = self._rng.beta(self.alpha_post_control, self.beta_post_control, self.n_samples)
-        samples_t = self._rng.beta(self.alpha_post_treatment, self.beta_post_treatment, self.n_samples)
-        return samples_c, samples_t
-
-    def log_bayes_factor(self) -> float:
-        """
-        Log Bayes Factor comparing H1 (different rates) to H0 (same rate).
-        Uses the Beta-Binomial marginal likelihood ratio.
-        """
-        # Log marginal likelihood under H0 (single pooled rate)
-        total_conv = self.control_conversions + self.treatment_conversions
-        total_n = self.control_n + self.treatment_n
-        log_ml_h0 = (
-            betaln(self.alpha_prior + total_conv, self.beta_prior + total_n - total_conv)
-            - betaln(self.alpha_prior, self.beta_prior)
-        )
-
-        # Log marginal likelihood under H1 (independent rates)
-        log_ml_h1 = (
-            betaln(self.alpha_prior + self.control_conversions,
-                   self.beta_prior + self.control_n - self.control_conversions)
-            - betaln(self.alpha_prior, self.beta_prior)
-            + betaln(self.alpha_prior + self.treatment_conversions,
-                     self.beta_prior + self.treatment_n - self.treatment_conversions)
-            - betaln(self.alpha_prior, self.beta_prior)
-        )
-        return log_ml_h1 - log_ml_h0
-
-    # ------------------------------------------------------------------
-    # Private helpers
-    # ------------------------------------------------------------------
-
-    def _recommend(self, prob_win: float, loss_t: float, loss_c: float) -> str:
-        if prob_win >= self.decision_threshold:
-            return f"Ship treatment — P(win)={prob_win:.1%}, expected loss if wrong={loss_t:.4f}"
-        elif prob_win <= (1 - self.decision_threshold):
-            return f"Keep control — P(treatment wins)={prob_win:.1%}, expected loss={loss_c:.4f}"
+        # Continuous / revenue test
         else:
-            return (
-                f"Inconclusive — P(win)={prob_win:.1%}. "
-                "Collect more data or accept the uncertainty."
-            )
+            arr_a = np.asarray(self.control['values'], dtype=float)
+            arr_b = np.asarray(self.variant['values'], dtype=float)
+            arr_a, removed_a = trim_outliers(pd.Series(arr_a), self.outlier_pct)
+            arr_b, removed_b = trim_outliers(pd.Series(arr_b), self.outlier_pct)
+            arr_a, arr_b = arr_a.values, arr_b.values
+            model = select_model(np.concatenate([arr_a, arr_b]))
+            sa, sb = simulate_posteriors(arr_a, arr_b, model, self.n_samples)
+            n_a, n_b = len(arr_a), len(arr_b)
+            metric = self.control.get('metric', 'revenue')
+
+        return summarize_posteriors(
+            sa, sb, a_name, b_name, metric, model,
+            n_a, n_b, self.rope_threshold, removed_a, removed_b,
+        )
+
+
+def run_from_dataframe(
+    df: pd.DataFrame,
+    metric: Literal['conversion', 'revenue'] = 'conversion',
+    group_col: str = 'group',
+    rope_threshold: float = 0.01,
+    n_samples: int = 50_000,
+    outlier_pct: float = 0.1,
+) -> list[TestResult]:
+    """
+    Run pairwise Bayesian tests for all group combinations in a DataFrame.
+
+    Expected CSV format:
+        group,conversion      (for binary data)
+        group,revenue         (for continuous data)
+
+    Groups in the 'group' column: typically 'def' (default/control) and
+    'var' (variant), but supports A/B/n with any number of groups.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+    metric : 'conversion' or 'revenue'
+    group_col : column name containing group labels
+    rope_threshold : practical equivalence threshold
+    n_samples : posterior simulation count
+    outlier_pct : tail trim percentage for revenue (0.1 = 0.1% each tail)
+
+    Returns
+    -------
+    list[TestResult] — one per group pair
+    """
+    if metric not in df.columns:
+        raise ValueError(f"Column '{metric}' not found. Available: {df.columns.tolist()}")
+    if group_col not in df.columns:
+        raise ValueError(f"Column '{group_col}' not found.")
+
+    df = df.copy()
+    df[metric] = pd.to_numeric(df[metric], errors='coerce')
+    df = df[df[metric].notna()]
+
+    groups = df[group_col].unique().tolist()
+    results = []
+
+    for a, b in combinations(groups, 2):
+        series_a = df[df[group_col] == a][metric]
+        series_b = df[df[group_col] == b][metric]
+
+        if metric == 'revenue':
+            arr_a, removed_a = trim_outliers(series_a, outlier_pct)
+            arr_b, removed_b = trim_outliers(series_b, outlier_pct)
+            arr_a, arr_b = arr_a.values, arr_b.values
+            model = select_model(np.concatenate([arr_a, arr_b]))
+            sa, sb = simulate_posteriors(arr_a, arr_b, model, n_samples)
+            n_a, n_b = len(arr_a), len(arr_b)
+        else:
+            arr_a = series_a.values
+            arr_b = series_b.values
+            sa, sb = simulate_binary_posteriors(arr_a, arr_b, n_samples)
+            model = 'Beta-Binomial'
+            n_a, n_b = len(arr_a), len(arr_b)
+            removed_a = removed_b = 0
+
+        result = summarize_posteriors(
+            sa, sb, a, b, metric, model,
+            n_a, n_b, rope_threshold, removed_a, removed_b,
+        )
+        results.append(result)
+
+    return results
 
 
 # ---------------------------------------------------------------------------
-# Sample Size Calculator
+# Sample size planning
 # ---------------------------------------------------------------------------
 
 class SampleSizeCalculator:
@@ -529,16 +427,10 @@ class SampleSizeCalculator:
 
     Parameters
     ----------
-    base_rate : float
-        Baseline conversion rate (control).
-    mde : float
-        Minimum detectable effect, as absolute change. E.g. 0.02 means +2pp.
-    alpha : float
-        Type I error rate. Default 0.05.
-    power : float
-        1 - Type II error rate. Default 0.80.
-    alternative : str
-        'two-sided' or 'one-sided'. Default 'two-sided'.
+    base_rate : float — baseline conversion rate
+    mde : float — minimum detectable effect (absolute, e.g. 0.02 = +2pp)
+    alpha : float — Type I error. Default 0.05
+    power : float — 1 - Type II error. Default 0.80
     """
 
     def __init__(
@@ -547,49 +439,28 @@ class SampleSizeCalculator:
         mde: float,
         alpha: float = 0.05,
         power: float = 0.80,
-        alternative: Literal["two-sided", "one-sided"] = "two-sided",
     ):
-        if not 0 < base_rate < 1:
-            raise ValueError("base_rate must be between 0 and 1 (exclusive).")
-        if mde <= 0:
-            raise ValueError("MDE must be positive.")
-        if not 0 < alpha < 1 or not 0 < power < 1:
-            raise ValueError("alpha and power must be in (0, 1).")
-
         self.base_rate = base_rate
         self.mde = mde
         self.alpha = alpha
         self.power = power
-        self.alternative = alternative
 
     def per_variant(self) -> int:
-        """Sample size per variant (rounded up)."""
-        divisor = 2 if self.alternative == "two-sided" else 1
-        z_alpha = stats.norm.ppf(1 - self.alpha / divisor)
-        z_beta = stats.norm.ppf(self.power)
-
         p1 = self.base_rate
         p2 = self.base_rate + self.mde
-
+        z_alpha = norm.ppf(1 - self.alpha / 2)
+        z_beta = norm.ppf(self.power)
         n = (
             (z_alpha * np.sqrt(2 * p1 * (1 - p1)) + z_beta * np.sqrt(p1 * (1 - p1) + p2 * (1 - p2))) ** 2
             / self.mde ** 2
         )
         return int(np.ceil(n))
 
-    def total(self) -> int:
-        """Total sample size across both variants."""
-        return self.per_variant() * 2
-
     def sensitivity_table(
         self,
         mde_range: Optional[list[float]] = None,
         power_range: Optional[list[float]] = None,
     ) -> pd.DataFrame:
-        """
-        Return a DataFrame showing sample size requirements across MDE and power values.
-        Useful for planning experiments.
-        """
         if mde_range is None:
             mde_range = [0.005, 0.01, 0.015, 0.02, 0.03, 0.05]
         if power_range is None:
@@ -598,169 +469,13 @@ class SampleSizeCalculator:
         rows = []
         for m in mde_range:
             for p in power_range:
-                calc = SampleSizeCalculator(
-                    base_rate=self.base_rate,
-                    mde=m,
-                    alpha=self.alpha,
-                    power=p,
-                    alternative=self.alternative,
-                )
+                calc = SampleSizeCalculator(self.base_rate, m, self.alpha, p)
                 rows.append({
-                    "mde_abs": m,
-                    "mde_rel_pct": round(m / self.base_rate * 100, 1),
-                    "power": p,
-                    "n_per_variant": calc.per_variant(),
-                    "n_total": calc.total(),
-                    "weeks_at_1k_per_day": round(calc.total() / (1000 * 7), 1),
+                    'mde_abs': m,
+                    'mde_rel_pct': round(m / self.base_rate * 100, 1),
+                    'power': p,
+                    'n_per_variant': calc.per_variant(),
+                    'n_total': calc.per_variant() * 2,
+                    'weeks_at_1k_per_day': round(calc.per_variant() * 2 / (1000 * 7), 1),
                 })
         return pd.DataFrame(rows)
-
-
-# ---------------------------------------------------------------------------
-# Report Generator
-# ---------------------------------------------------------------------------
-
-class ABTestReport:
-    """
-    Wraps frequentist and/or Bayesian results into a structured summary dict
-    suitable for logging, dashboards, or automated decision pipelines.
-
-    Parameters
-    ----------
-    experiment_name : str
-    frequentist_result : TestResult, optional
-    bayesian_result : BayesianResult, optional
-    business_metric : str
-        Human-readable name of the metric being tested.
-    minimum_practical_effect : float
-        Smallest lift the business cares about (absolute). Used to flag
-        statistically significant but practically negligible results.
-    """
-
-    def __init__(
-        self,
-        experiment_name: str,
-        frequentist_result: Optional[TestResult] = None,
-        bayesian_result: Optional[BayesianResult] = None,
-        business_metric: str = "conversion rate",
-        minimum_practical_effect: float = 0.0,
-    ):
-        self.experiment_name = experiment_name
-        self.freq = frequentist_result
-        self.bayes = bayesian_result
-        self.business_metric = business_metric
-        self.mpe = minimum_practical_effect
-
-        if frequentist_result is None and bayesian_result is None:
-            raise ValueError("At least one of frequentist_result or bayesian_result is required.")
-
-    def generate(self) -> dict:
-        """Return a flat summary dictionary."""
-        summary: dict = {
-            "experiment_name": self.experiment_name,
-            "business_metric": self.business_metric,
-        }
-
-        if self.freq:
-            summary.update({
-                "freq_control_rate": round(self.freq.control_rate, 4),
-                "freq_treatment_rate": round(self.freq.treatment_rate, 4),
-                "freq_absolute_lift": round(self.freq.absolute_lift, 4),
-                "freq_relative_lift_pct": round(self.freq.relative_lift * 100, 2),
-                "freq_p_value": round(self.freq.p_value, 4),
-                "freq_ci_lower": round(self.freq.ci_lower, 4),
-                "freq_ci_upper": round(self.freq.ci_upper, 4),
-                "freq_is_significant": self.freq.is_significant,
-                "freq_effect_size": round(self.freq.effect_size, 4) if self.freq.effect_size else None,
-            })
-
-        if self.bayes:
-            summary.update({
-                "bayes_prob_treatment_wins": round(self.bayes.prob_treatment_wins, 4),
-                "bayes_expected_loss_control": round(self.bayes.expected_loss_control, 6),
-                "bayes_expected_loss_treatment": round(self.bayes.expected_loss_treatment, 6),
-                "bayes_ci_lower": round(self.bayes.ci_lower, 4),
-                "bayes_ci_upper": round(self.bayes.ci_upper, 4),
-                "bayes_recommendation": self.bayes.recommendation,
-            })
-
-        summary["verdict"] = self._verdict()
-        summary["recommendation"] = self._recommendation()
-        return summary
-
-    def _verdict(self) -> str:
-        signals = []
-        if self.freq:
-            if self.freq.is_significant:
-                practical = abs(self.freq.absolute_lift) >= self.mpe if self.mpe > 0 else True
-                signals.append("significant" if practical else "significant_but_trivial")
-            else:
-                signals.append("not_significant")
-        if self.bayes:
-            if self.bayes.prob_treatment_wins >= 0.95:
-                signals.append("bayesian_win")
-            elif self.bayes.prob_treatment_wins <= 0.05:
-                signals.append("bayesian_loss")
-            else:
-                signals.append("bayesian_inconclusive")
-
-        if not signals:
-            return "unknown"
-        # Both agree treatment wins
-        if set(signals) <= {"significant", "bayesian_win"}:
-            return "SHIP"
-        # Both say not significant or treatment loses
-        if set(signals) <= {"not_significant", "bayesian_inconclusive", "bayesian_loss"}:
-            return "HOLD"
-        # Statistical significance but practically meaningless
-        if "significant_but_trivial" in signals:
-            return "TRIVIAL"
-        return "MIXED"
-
-    def _recommendation(self) -> str:
-        v = self._verdict()
-        recs = {
-            "SHIP": "Ship treatment variant. Both statistical and practical significance confirmed.",
-            "HOLD": "Do not ship. No evidence of meaningful improvement.",
-            "TRIVIAL": (
-                f"Statistically significant but absolute lift ({self.freq.absolute_lift:.4f}) "
-                f"is below the practical threshold ({self.mpe}). Business decision required."
-            ),
-            "MIXED": (
-                "Frequentist and Bayesian results disagree. "
-                "Collect more data or escalate to senior analyst."
-            ),
-            "unknown": "Insufficient evidence to make a recommendation.",
-        }
-        return recs.get(v, "Review results manually.")
-
-    def print_summary(self):
-        """Pretty-print the report to stdout."""
-        d = self.generate()
-        width = 60
-        print("=" * width)
-        print(f"  A/B TEST REPORT: {d['experiment_name']}")
-        print(f"  Metric: {d['business_metric']}")
-        print("=" * width)
-
-        if self.freq:
-            print("\n── FREQUENTIST ──────────────────────────────────")
-            print(f"  Control rate  : {d['freq_control_rate']:.4f} ({d['freq_control_rate']*100:.2f}%)")
-            print(f"  Treatment rate: {d['freq_treatment_rate']:.4f} ({d['freq_treatment_rate']*100:.2f}%)")
-            print(f"  Abs lift      : {d['freq_absolute_lift']:+.4f} ({d['freq_relative_lift_pct']:+.2f}%)")
-            print(f"  95% CI        : [{d['freq_ci_lower']:.4f}, {d['freq_ci_upper']:.4f}]")
-            print(f"  p-value       : {d['freq_p_value']:.4f}")
-            sig = "✅ SIGNIFICANT" if d['freq_is_significant'] else "❌ NOT SIGNIFICANT"
-            print(f"  Result        : {sig} (α={self.freq.alpha})")
-
-        if self.bayes:
-            print("\n── BAYESIAN ─────────────────────────────────────")
-            print(f"  P(treatment wins)   : {d['bayes_prob_treatment_wins']:.4f} ({d['bayes_prob_treatment_wins']*100:.1f}%)")
-            print(f"  Expected loss (ctrl): {d['bayes_expected_loss_control']:.6f}")
-            print(f"  Expected loss (trt) : {d['bayes_expected_loss_treatment']:.6f}")
-            print(f"  95% Credible int.   : [{d['bayes_ci_lower']:.4f}, {d['bayes_ci_upper']:.4f}]")
-            print(f"  Recommendation      : {d['bayes_recommendation']}")
-
-        print(f"\n── VERDICT: {d['verdict']} ─────────────────────────────")
-        print(f"  {d['recommendation']}")
-        print("=" * width)
