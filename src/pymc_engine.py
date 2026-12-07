@@ -45,11 +45,9 @@ Usage:
     result.plot_posterior()   # Posterior distributions + lift
 """
 
-from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass, field
-from typing import Literal, Optional
 
 import numpy as np
 import pandas as pd
@@ -61,9 +59,7 @@ import matplotlib.pyplot as plt
 import matplotlib.gridspec as gridspec
 
 
-# ---------------------------------------------------------------------------
 # Result container
-# ---------------------------------------------------------------------------
 
 @dataclass
 class PyMCResult:
@@ -86,8 +82,8 @@ class PyMCResult:
     n_divergences: int        # NUTS divergences (0 = healthy)
     decision: str
     trace: object = field(default=None, repr=False)   # az.InferenceData
-    n_a: Optional[int] = None
-    n_b: Optional[int] = None
+    n_a: int = None
+    n_b: int = None
     notes: list[str] = field(default_factory=list)
 
     def plot_posterior(self, figsize=(14, 5)):
@@ -157,18 +153,16 @@ class PyMCResult:
             var_names = ['mu_a', 'mu_b', 'lift']
         return az.plot_trace(self.trace, var_names=var_names, combined=False)
 
-    def summary(self) -> pd.DataFrame:
+    def summary(self):
         """ArviZ summary table with R-hat and ESS for all parameters."""
         if self.trace is None:
             return pd.DataFrame()
         return az.summary(self.trace)
 
 
-# ---------------------------------------------------------------------------
 # Model selection (same logic as your existing engine)
-# ---------------------------------------------------------------------------
 
-def select_model(data: np.ndarray) -> str:
+def select_model(data: np.ndarray):
     sk = skew(data)
     ku = kurtosis(data)
     if data.min() <= 0:
@@ -182,11 +176,9 @@ def select_model(data: np.ndarray) -> str:
     return 'normal'
 
 
-# ---------------------------------------------------------------------------
 # Outlier trimming
-# ---------------------------------------------------------------------------
 
-def trim_outliers(arr: np.ndarray, pct: float = 0.1) -> tuple[np.ndarray, int]:
+def trim_outliers(arr: np.ndarray, pct: float = 0.1):
     if pct <= 0 or len(arr) < 10:
         return arr, 0
     lower = np.percentile(arr, pct)
@@ -195,11 +187,9 @@ def trim_outliers(arr: np.ndarray, pct: float = 0.1) -> tuple[np.ndarray, int]:
     return arr[mask], int((~mask).sum())
 
 
-# ---------------------------------------------------------------------------
 # PyMC model builders
-# ---------------------------------------------------------------------------
 
-def _build_conversion_model(data_a: np.ndarray, data_b: np.ndarray) -> pm.Model:
+def _build_conversion_model(data_a: np.ndarray, data_b: np.ndarray):
     """
     Hierarchical Beta-Binomial model for binary conversion data.
 
@@ -244,7 +234,7 @@ def _build_revenue_model(
     data_a: np.ndarray,
     data_b: np.ndarray,
     model_name: str,
-) -> pm.Model:
+):
     """
     Continuous revenue model with distribution selected from data shape.
 
@@ -313,9 +303,7 @@ def _build_revenue_model(
     return model
 
 
-# ---------------------------------------------------------------------------
 # Main class
-# ---------------------------------------------------------------------------
 
 class PyMCTest:
     """
@@ -349,7 +337,7 @@ class PyMCTest:
         self,
         data_a,
         data_b,
-        metric_type: Literal['conversion', 'revenue'] = 'conversion',
+        metric_type: str = 'conversion',
         group_a: str = 'def',
         group_b: str = 'var',
         rope_threshold: float = 0.01,
@@ -371,7 +359,7 @@ class PyMCTest:
         self.chains = chains
         self.target_accept = target_accept
 
-    def run(self) -> tuple[PyMCResult, az.InferenceData]:
+    def run(self):
         """
         Build model, sample with NUTS, compute inference quantities.
         Returns (PyMCResult, az.InferenceData).
@@ -479,7 +467,7 @@ class PyMCTest:
         abs_lift: float,
         hdi_lower: float,
         hdi_upper: float,
-    ) -> str:
+    ):
         if prob_rope > 0.8:
             return (
                 f"✅ Practically equivalent — P(ROPE)={prob_rope:.2f}. "
@@ -502,7 +490,7 @@ class PyMCTest:
                 f"95% HDI [{hdi_lower:.4f}, {hdi_upper:.4f}]. Collect more data."
             )
 
-    def relative_lift_str(self, abs_lift: float) -> str:
+    def relative_lift_str(self, abs_lift: float):
         # Need mean_a to compute relative — approximate from raw data
         mean_a = float(np.mean(self.data_a_raw))
         if mean_a == 0:
@@ -510,13 +498,11 @@ class PyMCTest:
         return f"{abs_lift / mean_a * 100:+.1f}%"
 
 
-# ---------------------------------------------------------------------------
 # Convenience: run from DataFrame (same interface as ab_test_engine)
-# ---------------------------------------------------------------------------
 
 def run_pymc_from_dataframe(
     df: pd.DataFrame,
-    metric: Literal['conversion', 'revenue'] = 'conversion',
+    metric: str = 'conversion',
     group_col: str = 'group',
     control_name: str = 'def',
     rope_threshold: float = 0.01,
@@ -525,7 +511,7 @@ def run_pymc_from_dataframe(
     tune: int = 1000,
     chains: int = 4,
     target_accept: float = 0.95,
-) -> list[tuple[PyMCResult, az.InferenceData]]:
+):
     """
     Run PyMC Bayesian test for all group pairs in a DataFrame.
 

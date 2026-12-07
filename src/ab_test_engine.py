@@ -26,21 +26,17 @@ Usage (revenue, from DataFrame):
     results = run_from_dataframe(df, metric='revenue')
 """
 
-from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass, field
 from itertools import combinations
-from typing import Literal, Optional
 
 import numpy as np
 import pandas as pd
 from scipy.stats import skew, kurtosis, norm, t as student_t
 
 
-# ---------------------------------------------------------------------------
 # Result containers
-# ---------------------------------------------------------------------------
 
 @dataclass
 class TestResult:
@@ -59,18 +55,16 @@ class TestResult:
     expected_loss_a: float            # Expected loss if we keep A when B is better
     expected_loss_b: float            # Expected loss if we ship B when A is better
     decision: str
-    n_a: Optional[int] = None
-    n_b: Optional[int] = None
-    outliers_removed_a: Optional[int] = None
-    outliers_removed_b: Optional[int] = None
+    n_a: int = None
+    n_b: int = None
+    outliers_removed_a: int = None
+    outliers_removed_b: int = None
     notes: list[str] = field(default_factory=list)
 
 
-# ---------------------------------------------------------------------------
 # Model selection
-# ---------------------------------------------------------------------------
 
-def select_model(data: np.ndarray) -> str:
+def select_model(data: np.ndarray):
     """
     Choose posterior simulation model based on data shape.
 
@@ -95,9 +89,7 @@ def select_model(data: np.ndarray) -> str:
     return 'normal'
 
 
-# ---------------------------------------------------------------------------
 # Posterior simulation
-# ---------------------------------------------------------------------------
 
 def simulate_posteriors(
     control: np.ndarray,
@@ -105,7 +97,7 @@ def simulate_posteriors(
     model: str,
     n_samples: int = 50_000,
     seed: int = 42,
-) -> tuple[np.ndarray, np.ndarray]:
+):
     """
     Simulate posterior distributions for control and variant.
 
@@ -154,7 +146,7 @@ def simulate_binary_posteriors(
     variant: np.ndarray,
     n_samples: int = 50_000,
     seed: int = 42,
-) -> tuple[np.ndarray, np.ndarray]:
+):
     """
     Beta-Binomial conjugate model for binary (conversion) data.
     Prior: Beta(1, 1) — uniform, uninformative.
@@ -169,9 +161,7 @@ def simulate_binary_posteriors(
     return sa, sb
 
 
-# ---------------------------------------------------------------------------
 # Inference from posterior samples
-# ---------------------------------------------------------------------------
 
 def summarize_posteriors(
     sa: np.ndarray,
@@ -185,7 +175,7 @@ def summarize_posteriors(
     rope_threshold: float = 0.01,
     outliers_removed_a: int = 0,
     outliers_removed_b: int = 0,
-) -> TestResult:
+):
     """Compute all inference quantities from posterior samples."""
 
     prob_b_wins = float(np.mean(sb > sa))
@@ -254,11 +244,9 @@ def summarize_posteriors(
     )
 
 
-# ---------------------------------------------------------------------------
 # Outlier removal
-# ---------------------------------------------------------------------------
 
-def trim_outliers(series: pd.Series, pct: float = 0.1) -> tuple[pd.Series, int]:
+def trim_outliers(series: pd.Series, pct: float = 0.1):
     """
     Remove extreme values from each tail.
     Default 0.1% each side — matches revenue data treatment at Entain.
@@ -272,9 +260,7 @@ def trim_outliers(series: pd.Series, pct: float = 0.1) -> tuple[pd.Series, int]:
     return cleaned, len(series) - len(cleaned)
 
 
-# ---------------------------------------------------------------------------
 # Main entry points
-# ---------------------------------------------------------------------------
 
 class BayesianTest:
     """
@@ -312,7 +298,7 @@ class BayesianTest:
         self.n_samples = n_samples
         self.outlier_pct = outlier_pct
 
-    def run(self) -> TestResult:
+    def run(self):
         a_name = self.control['group']
         b_name = self.variant['group']
 
@@ -348,12 +334,12 @@ class BayesianTest:
 
 def run_from_dataframe(
     df: pd.DataFrame,
-    metric: Literal['conversion', 'revenue'] = 'conversion',
+    metric: str = 'conversion',
     group_col: str = 'group',
     rope_threshold: float = 0.01,
     n_samples: int = 50_000,
     outlier_pct: float = 0.1,
-) -> list[TestResult]:
+):
     """
     Run pairwise Bayesian tests for all group combinations in a DataFrame.
 
@@ -417,9 +403,7 @@ def run_from_dataframe(
     return results
 
 
-# ---------------------------------------------------------------------------
 # Sample size planning
-# ---------------------------------------------------------------------------
 
 class SampleSizeCalculator:
     """
@@ -445,7 +429,7 @@ class SampleSizeCalculator:
         self.alpha = alpha
         self.power = power
 
-    def per_variant(self) -> int:
+    def per_variant(self):
         p1 = self.base_rate
         p2 = self.base_rate + self.mde
         z_alpha = norm.ppf(1 - self.alpha / 2)
@@ -458,9 +442,9 @@ class SampleSizeCalculator:
 
     def sensitivity_table(
         self,
-        mde_range: Optional[list[float]] = None,
-        power_range: Optional[list[float]] = None,
-    ) -> pd.DataFrame:
+        mde_range: list[float] = None,
+        power_range: list[float] = None,
+    ):
         if mde_range is None:
             mde_range = [0.005, 0.01, 0.015, 0.02, 0.03, 0.05]
         if power_range is None:

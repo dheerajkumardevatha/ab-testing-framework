@@ -9,18 +9,14 @@ Usage:
     df = simulate_conversion_test(n_control=500, n_treatment=500, base_rate=0.68, lift=0.06)
 """
 
-from __future__ import annotations
 
 from datetime import date, timedelta
-from typing import Optional
 
 import numpy as np
 import pandas as pd
 
 
-# ---------------------------------------------------------------------------
 # Core simulators
-# ---------------------------------------------------------------------------
 
 def simulate_conversion_test(
     n_control: int,
@@ -28,7 +24,7 @@ def simulate_conversion_test(
     base_rate: float,
     lift: float,
     seed: int = 42,
-) -> pd.DataFrame:
+):
     """
     Simulate a binary conversion A/B test.
 
@@ -78,7 +74,7 @@ def simulate_revenue_test(
     distribution: str = "lognormal",
     conversion_rate: float = 0.40,
     seed: int = 42,
-) -> pd.DataFrame:
+):
     """
     Simulate revenue per user for an A/B test. Non-converting users get revenue = 0.
 
@@ -101,7 +97,7 @@ def simulate_revenue_test(
     rng = np.random.default_rng(seed)
     treatment_revenue_mean = base_revenue * (1 + lift)
 
-    def _draw_revenue(n: int, mean: float, dist: str) -> np.ndarray:
+    def _draw_revenue(n: int, mean: float, dist: str):
         if dist == "lognormal":
             # Parameterise lognormal from desired mean
             sigma = 1.0
@@ -133,17 +129,15 @@ def simulate_revenue_test(
     return pd.concat(rows, ignore_index=True)
 
 
-# ---------------------------------------------------------------------------
 # Gaming-specific simulators
-# ---------------------------------------------------------------------------
 
 def simulate_login_success_rate(
     n_per_variant: int = 500,
     control_success_rate: float = 0.68,
     treatment_lift: float = 0.04,
-    start_date: Optional[date] = None,
+    start_date: date = None,
     seed: int = 42,
-) -> pd.DataFrame:
+):
     """
     Simulate a login flow A/B test (e.g. biometric vs. password, or new UI vs. old).
 
@@ -226,7 +220,7 @@ def simulate_deposit_funnel(
     treatment_lift: float = 0.03,
     base_deposit_amount: float = 85.0,
     seed: int = 42,
-) -> pd.DataFrame:
+):
     """
     Simulate a deposit flow A/B test (e.g. new payment page, simplified form,
     added payment methods).
@@ -295,7 +289,7 @@ def simulate_cta_button_test(
     control_ctr: float = 0.12,
     treatment_lift: float = 0.02,
     seed: int = 42,
-) -> pd.DataFrame:
+):
     """
     Simulate a CTA button A/B test (e.g. 'Bet Now' vs 'Place Bet', colour change,
     size or position change).
@@ -327,9 +321,7 @@ def simulate_cta_button_test(
     }).sample(frac=1, random_state=seed).reset_index(drop=True)
 
 
-# ---------------------------------------------------------------------------
 # CSV export helper
-# ---------------------------------------------------------------------------
 
 def export_sample_csv(path: str = "data/sample_login_test.csv", seed: int = 42):
     """
